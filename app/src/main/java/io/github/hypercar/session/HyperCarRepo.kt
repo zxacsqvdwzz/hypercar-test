@@ -6548,6 +6548,7 @@ object HyperCarRepo {
     fun exportLogs() {
         scope.launch {
             io.github.hypercar.spike.SpikeShell.flushCallAudioDiagnosticsForExport(::log)
+            collectBluetoothStackAudit()
             mediaLog.flush()
             hfpLog.flush()
             val logs = withContext(Dispatchers.IO) {
@@ -6586,6 +6587,50 @@ object HyperCarRepo {
                 log("LOG: 导出失败 - ${e.message}")
             }
         }
+    }
+
+    /**
+     * OPPO/BMW CarPlay 发现阶段专项诊断。Android 公共 API 不提供读取本机 SDP 数据库的接口，
+     * 因此这里通过已授权的 Shizuku 收集蓝牙系统服务 dump，供对照服务端注册/车机搜索窗口。
+     * 这份 dump 只能说明系统服务状态，不能单独证明宝马已经看到了本机 SDP 记录。
+     */
+    private suspend fun collectBluetoothStackAudit() {
+        log("BT-STACK-AUDIT: begin shizuku_ready=${io.github.hypercar.shizuku.ShizukuTools.isReady}")
+        if (!io.github.hypercar.shizuku.ShizukuTools.isReady) {
+            log("BT-STACK-AUDIT: skipped reason=shizuku_not_ready")
+            return
+        }
+        val services = runCatching {
+            io.github.hypercar.shizuku.ShizukuTools.exec("dumpsys -l | grep -i bluetooth", 4_000)
+        }.getOrNull()
+        if (services == null) {
+            log("BT-STACK-AUDIT: service_list unavailable")
+        } else {
+            log("BT-STACK-AUDIT: service_list exit=${services.code} output=${services.out.trim().replace('\n', ';').take(1200)}")
+        }
+        val dump = runCatching {
+            io.github.hypercar.shizuku.ShizukuTools.exec("dumpsys bluetooth_manager", 7_000)
+        }.getOrNull()
+        if (dump == null) {
+            log("BT-STACK-AUDIT: bluetooth_manager unavailable")
+            return
+        }
+        log("BT-STACK-AUDIT: bluetooth_manager exit=${dump.code} bytes=${dump.out.length} err=${dump.err.trim().take(240)}")
+        val interesting = dump.out.lineSequence()
+            .filter { line ->
+                line.contains(Regex("(?i)(sdp|rfcomm|uuid|bond|acl|profile|adapter|discover|service|state|connection|scanmode)"))
+            }
+            .take(80)
+            .map { line ->
+                line.replace(Regex("(?i)(?:[0-9a-f]{2}:){5}[0-9a-f]{2}"), "<mac>").trim().take(360)
+            }
+            .toList()
+        if (interesting.isEmpty()) {
+            log("BT-STACK-AUDIT: no_matching_dump_lines; dump_head=${dump.out.lineSequence().take(8).joinToString(" | ").take(900)}")
+        } else {
+            interesting.forEachIndexed { index, line -> log("BT-STACK-AUDIT[$index]: $line") }
+        }
+        log("BT-STACK-AUDIT: end note=system_dump_is_not_peer_sdp_confirmation")
     }
 
     /** 写 `Download/HyperCar/hypercar-log-<时间戳>.txt`；Android 10+ 走 MediaStore 免权限。 */
